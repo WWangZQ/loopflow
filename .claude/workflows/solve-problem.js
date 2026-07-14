@@ -118,15 +118,38 @@ const verificationSchema = {
 
 /* ── helpers ─────────────────────────────────────────────────── */
 
-function briefIsUsable(input) {
-  return Boolean(
-    input &&
-      typeof input.problem === 'string' && input.problem.trim() &&
-      Array.isArray(input.acceptanceCriteria) && input.acceptanceCriteria.length > 0 &&
-      input.acceptanceCriteria.every((item) => typeof item === 'string' && item.trim()) &&
-      Array.isArray(input.protectedPaths) &&
-      input.protectedPaths.every((item) => typeof item === 'string'),
-  )
+function validateBrief(input) {
+  const errors = []
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return ['顶层 args 必须是对象。']
+  }
+  const allowedFields = new Set([
+    'problem',
+    'acceptanceCriteria',
+    'protectedPaths',
+    'workspaceOutputs',
+    'otherConstraints',
+  ])
+  const unexpectedFields = Object.keys(input).filter((field) => !allowedFields.has(field))
+  if (unexpectedFields.length > 0) {
+    errors.push(`存在未定义的顶层字段：${unexpectedFields.join(', ')}。只允许 problem、acceptanceCriteria、protectedPaths、workspaceOutputs、otherConstraints。`)
+  }
+  if (typeof input.problem !== 'string' || !input.problem.trim()) {
+    errors.push('problem 缺失或类型错误：必须是非空 string。')
+  }
+  if (!Array.isArray(input.acceptanceCriteria) || input.acceptanceCriteria.length === 0 || !input.acceptanceCriteria.every((item) => typeof item === 'string' && item.trim())) {
+    errors.push('acceptanceCriteria 缺失或类型错误：必须是至少包含一项非空 string 的 string[]。')
+  }
+  if (!Array.isArray(input.protectedPaths) || !input.protectedPaths.every((item) => typeof item === 'string')) {
+    errors.push('protectedPaths 缺失或类型错误：必须是 string[]。')
+  }
+  if (!Array.isArray(input.workspaceOutputs) || !input.workspaceOutputs.every((item) => typeof item === 'string')) {
+    errors.push('workspaceOutputs 缺失或类型错误：必须是 string[]。')
+  }
+  if (!Array.isArray(input.otherConstraints) || !input.otherConstraints.every((item) => typeof item === 'string')) {
+    errors.push('otherConstraints 缺失或类型错误：必须是 string[]。')
+  }
+  return errors
 }
 
 function emptyExecution(status = 'blocked') {
@@ -154,13 +177,13 @@ function result(status, brief, researchReport, plan, execution, verification, fa
     verification,
     failures,
     repairLog,
-    trace: { correlationId: brief?.correlationId || 'unspecified', phases, logRefs: [] },
+    trace: { phases, logRefs: [] },
   }
 }
 
 function pathRole(path) {
-  const p = brief.protectedPaths || []
-  const w = brief.workspaceOutputs || []
+  const p = brief.protectedPaths
+  const w = brief.workspaceOutputs
   if (p.some((prefix) => path.startsWith(prefix))) return 'protected'
   if (w.some((prefix) => path.startsWith(prefix))) return 'workspace'
   return 'unknown'
@@ -168,13 +191,21 @@ function pathRole(path) {
 
 /* ── main ─────────────────────────────────────────────────────── */
 
-const brief = args
+let brief = args
+if (typeof brief === 'string') {
+  try {
+    brief = JSON.parse(brief)
+  } catch {
+    // Keep the original string so validateBrief can report the contract error.
+  }
+}
+const briefErrors = validateBrief(brief)
 const phases = ['brief_validation']
 const repairLog = []
 const failures = []
 let agentCalls = 0
 
-if (!briefIsUsable(brief)) {
+if (briefErrors.length > 0) {
   return result(
     'needs_clarification',
     brief || null,
@@ -183,10 +214,10 @@ if (!briefIsUsable(brief)) {
     emptyExecution(),
     emptyVerification(
       Array.isArray(brief?.acceptanceCriteria) ? brief.acceptanceCriteria : [],
-      '问题说明书缺少问题描述、验收标准、protectedPaths 或 workspaceOutputs。需要在 Clarifier 中补全。',
+      `问题说明书契约校验失败：${briefErrors.join('；')}`,
       'understanding',
     ),
-    ['输入不是已确认且可核对的问题说明书。'],
+    briefErrors,
     [],
     phases,
   )
@@ -199,10 +230,13 @@ async function ask(prompt, schema, phaseName) {
 }
 
 const briefText = JSON.stringify(brief)
-const protectedPathsText = (brief.protectedPaths || []).join('\n- ')
-const workspaceDir = (brief.workspaceOutputs && brief.workspaceOutputs.length > 0)
+const protectedPathsText = brief.protectedPaths.join('\n- ')
+const workspaceDir = brief.workspaceOutputs.length > 0
   ? brief.workspaceOutputs[0]
   : 'artifacts/'
+const otherConstraintsText = brief.otherConstraints.length > 0
+  ? brief.otherConstraints.join('\n- ')
+  : '（无）'
 
 // ── Investigation ────────────────────────────────────────────────
 phases.push('investigation')
@@ -227,7 +261,7 @@ try {
   scoutResults = await parallel(
     perspectives.slice(0, LIMITS.maxScouts).map(([name, task]) => () =>
       ask(
-        `${scoutRule}\n${SCOPED_CLONE_RULE}\n\n你是 ${name}。${task}\n\n已确认的问题说明书：\n${briefText}\n\n受保护路径（任何阶段不得修改）：\n- ${protectedPathsText}\n工作区产出目录（Executor 所有，调研阶段不得在其中创建文件）：${workspaceDir}`,
+        `${scoutRule}\n${SCOPED_CLONE_RULE}\n\n你是 ${name}。${task}\n\n已确认的问题说明书：\n${briefText}\n\n受保护路径（任何阶段不得修改）：\n- ${protectedPathsText}\n其他约束（任何阶段必须遵守）：\n- ${otherConstraintsText}\n工作区产出目录（Executor 所有，调研阶段不得在其中创建文件）：${workspaceDir}`,
         scoutSchema,
         'Investigation',
       ),
@@ -261,7 +295,7 @@ async function reviewPlan(candidatePlan, report, label) {
   let repeated = 0
   for (let iteration = 1; iteration <= LIMITS.maxCritiques; iteration += 1) {
     const critique = await ask(
-      `你是独立 Critic，只审查计划，绝不执行或修改文件。逐条对照验收标准和 protectedPaths/workspaceOutputs 约束，检查证据、范围、安全性、测试可证伪性和回滚性。特别检查计划是否越界触碰 protectedPaths。\n\n问题说明书：${briefText}\n受保护路径（禁止修改）：- ${protectedPathsText}\n工作区产出目录（允许创建/合并/覆盖）：${workspaceDir}\n计划：${JSON.stringify(currentPlan)}\n调研证据：${JSON.stringify(report)}\n之前的评审：${JSON.stringify(localCritiques)}`,
+      `你是独立 Critic，只审查计划，绝不执行或修改文件。逐条对照验收标准和 protectedPaths/workspaceOutputs 约束，检查证据、范围、安全性、测试可证伪性和回滚性。特别检查计划是否越界触碰 protectedPaths。\n\n问题说明书：${briefText}\n受保护路径（禁止修改）：- ${protectedPathsText}\n其他约束（必须遵守）：- ${otherConstraintsText}\n计划：${JSON.stringify(currentPlan)}\n调研证据：${JSON.stringify(report)}\n之前的评审：${JSON.stringify(localCritiques)}`,
       critiqueSchema,
       'Planning',
     )
@@ -273,7 +307,7 @@ async function reviewPlan(candidatePlan, report, label) {
     if (repeated >= LIMITS.maxRepeatedDiagnosis) break
     if (iteration < LIMITS.maxCritiques) {
       currentPlan = await ask(
-        `你是 Planner。仅根据 Critic 诊断在原约束内修订计划；不得弱化约束、不得触碰 protectedPaths。每步保留 completionStandard，并覆盖全部验收标准。\n\n问题说明书：${briefText}\n受保护路径（禁止修改）：- ${protectedPathsText}\n工作区产出目录：${workspaceDir}\n原计划：${JSON.stringify(currentPlan)}\nCritic 诊断：${JSON.stringify(critique)}`,
+        `你是 Planner。仅根据 Critic 诊断在原约束内修订计划；不得弱化约束、不得触碰 protectedPaths。每步保留 completionStandard，并覆盖全部验收标准。\n\n问题说明书：${briefText}\n受保护路径（禁止修改）：- ${protectedPathsText}\n工作区产出目录：${workspaceDir}\n其他约束（必须遵守）：- ${otherConstraintsText}\n原计划：${JSON.stringify(currentPlan)}\nCritic 诊断：${JSON.stringify(critique)}`,
         planSchema,
         'Planning',
       )
@@ -284,7 +318,7 @@ async function reviewPlan(candidatePlan, report, label) {
 
 async function makePlan(report, label) {
   const proposed = await ask(
-    `你是 Planner。根据已确认问题说明书和调研报告，提出最小、可逆的分步计划。每一步必须有 completionStandard；必须覆盖每条验收标准，明确 included/excluded scope、测试策略。绝对禁止触碰 protectedPaths。所有文档产物（报告、合并文件等）放入 ${workspaceDir}，该目录内允许创建/合并/覆盖。\n\n问题说明书：${briefText}\n受保护路径（禁止修改）：- ${protectedPathsText}\n工作区产出目录：${workspaceDir}\n调研报告：${JSON.stringify(report)}`,
+    `你是 Planner。根据已确认问题说明书和调研报告，提出最小、可逆的分步计划。每一步必须有 completionStandard；必须覆盖每条验收标准，明确 included/excluded scope、测试策略。绝对禁止触碰 protectedPaths。所有文档产物（报告、合并文件等）放入 ${workspaceDir}，该目录内允许创建/合并/覆盖。\n\n问题说明书：${briefText}\n受保护路径（禁止修改）：- ${protectedPathsText}\n工作区产出目录：${workspaceDir}\n其他约束（必须遵守）：- ${otherConstraintsText}\n调研报告：${JSON.stringify(report)}`,
     planSchema,
     'Planning',
   )
@@ -328,6 +362,8 @@ for (let repairRound = 1; repairRound <= LIMITS.maxRepairRounds; repairRound += 
       `你是 Executor。按已批准计划执行并自测。规则：
 - 只能修改计划 included scope 内的文件。
 - protectedPaths（受保护路径）绝对不能修改：${protectedPathsText}
+- workspaceOutputs（允许自产文档）：${workspaceDir}
+- otherConstraints（其他约束）必须全部遵守：${otherConstraintsText}
 - 所有自产文档/合并产物放入 ${workspaceDir}，该目录内允许创建、合并与覆盖自己的产物。
 - 不得扩大范围、做无关重构或自行修订计划。
 - 记录实际 changedPaths、测试、证据和失败。
@@ -360,6 +396,7 @@ for (let repairRound = 1; repairRound <= LIMITS.maxRepairRounds; repairRound += 
 问题说明书：${briefText}
 受保护路径（禁止修改）：- ${protectedPathsText}
 工作区产出目录：${workspaceDir}
+其他约束（必须遵守）：- ${otherConstraintsText}
 已批准计划：${JSON.stringify(acceptedPlan)}
 Executor 结果：${JSON.stringify(execution)}`,
       verificationSchema,
@@ -423,7 +460,7 @@ Executor 结果：${JSON.stringify(execution)}`,
   // ── plan 层返工 ────────────────────────────────────────────────
   if (level === 'plan') {
     if (verification.suggestion && /constraint|约束|protected.*path|scope|范围/i.test(verification.suggestion)) {
-      failures.push('计划修订可能触碰 protectedPaths 或 constraints，按红线规则停止。')
+      failures.push('计划修订可能触碰 protectedPaths 或 otherConstraints，按红线规则停止。')
       return result('blocked', brief, researchReport, acceptedPlan, execution, verification, failures, repairLog, phases)
     }
     if (repairRound >= LIMITS.maxRepairRounds) {
@@ -433,7 +470,7 @@ Executor 结果：${JSON.stringify(execution)}`,
     try {
       const replanned = await reviewPlan(
         await ask(
-          `你是 Planner。根据 Verifier 的 plan 层诊断在原约束内修订计划；不得触碰 protectedPaths。\n\n问题说明书：${briefText}\n受保护路径（禁止修改）：- ${protectedPathsText}\n当前计划：${JSON.stringify(acceptedPlan)}\nVerifier 诊断：${JSON.stringify(verification)}\n调研报告：${JSON.stringify(researchReport)}`,
+          `你是 Planner。根据 Verifier 的 plan 层诊断在原约束内修订计划；不得触碰 protectedPaths。\n\n问题说明书：${briefText}\n受保护路径（禁止修改）：- ${protectedPathsText}\n其他约束（必须遵守）：- ${otherConstraintsText}\n当前计划：${JSON.stringify(acceptedPlan)}\nVerifier 诊断：${JSON.stringify(verification)}\n调研报告：${JSON.stringify(researchReport)}`,
           planSchema,
           'Planning',
         ),

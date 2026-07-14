@@ -19,9 +19,10 @@ argument-hint: [你的问题]
 3. 每轮结束时复述：**"我现在的理解是……对吗？"**，等待用户明确确认后再继续。
 4. 不得替用户补全没有说出的意图；不确定就继续问。
 5. 循环澄清，直到用户对完整复述明确点头。
-6. 澄清过程中同时收集两类路径信息以填充 protectedPaths 与 workspaceOutputs：
-   - **protectedPaths**：用户的源码目录、数据文件、配置、第三方依赖等——任何阶段都不得修改。通常包括 `src/`、`tests/`、`app/`、`lib/`、`data/` 等。
-   - **workspaceOutputs**：一个专门给 workflow 使用的产出目录（如 `outputs/`、`artifacts/`），允许 Executor 在其中创建、合并与覆盖自产文档。调研阶段 scout 只能在该目录下 clone 公开仓库，不得在其中创建其他文件。
+6. 澄清过程中同时收集三类约束信息，字段名称与 workflow 契约必须完全一致：
+   - **protectedPaths (`string[]`)**：用户文件与上游源码，任何阶段均不得修改。
+   - **workspaceOutputs (`string[]`)**：workflow 自产文档目录；Executor 可在其中创建、合并与覆盖自己的产物。调研阶段 scout 只可在该目录的 `research/` 子目录中 clone 公开仓库，不得创建其他文件。
+   - **otherConstraints (`string[]`)**：除路径之外的范围、时间、预算、安全边界与用户偏好；没有时传空数组 `[]`。
 
 ## 第二步：产出《问题说明书》（必须正式展示并获得明确确认）
 
@@ -41,7 +42,7 @@ argument-hint: [你的问题]
 
 每条验收标准必须是可验证的事实陈述，不能用"看起来不错"之类的模糊表述。
 
-### 三、已知约束
+### 三、路径边界
 
 #### protectedPaths（受保护路径——任何阶段不得修改）
 
@@ -49,17 +50,19 @@ argument-hint: [你的问题]
 - [ ] `tests/`
 - [ ] `package.json`
 
-#### workspaceOutputs（workflow 自产文档目录——允许创建/合并/覆盖）
+#### workspaceOutputs（workflow 自产文档目录——允许 Executor 创建/合并/覆盖）
 
 - [ ] `artifacts/`
 
-### 四、附加说明（可选）
+### 四、otherConstraints（其他约束）
 
-范围限制、时间/预算约束、用户偏好、风险提示等。
+- [ ] 时间、预算、范围、安全边界或用户偏好；没有时明确写“无”，传入空数组 `[]`。
 
 ---
 
-展示完以上完整说明书后，**必须等待用户明确确认**（例如用户回复"确认""没问题""开始吧"等明确肯定词语）。用户未确认前，禁止进入第三步。若用户提出修改，更新说明书后重新展示并重新请求确认。
+展示完以上完整说明书后，**必须等待用户明确确认**（例如用户回复"确认""没问题""开始吧"等明确肯定词语）。用户未确认前，禁止进入第三步。
+
+**确认失效规则：**问题说明书一经用户确认后，只要其中任何字段、文字、清单项或路径发生任何修改，此前确认立即作废。必须重新完整展示修改后的五字段说明书，并重新获得用户明确确认。在重新确认前，禁止启动任何调研 agent、子代理或 workflow。
 
 ## 第三步：调用自动阶段
 
@@ -67,7 +70,7 @@ argument-hint: [你的问题]
 
 `.claude/workflows/solve-problem.js`
 
-把已确认说明书作为结构化 `args` 传入：
+把已确认说明书作为结构化 `args` 传入。契约固定为以下五个顶层字段，不得增删、改名或改变类型：
 
 ```json
 {
@@ -75,14 +78,27 @@ argument-hint: [你的问题]
   "acceptanceCriteria": ["验收标准 1", "验收标准 2"],
   "protectedPaths": ["src/", "tests/", "app/"],
   "workspaceOutputs": ["artifacts/"],
-  "correlationId": "可选标识符"
+  "otherConstraints": ["不访问生产环境", "总耗时不超过两小时"]
 }
 ```
 
+- `problem` 必须是非空 `string`。
+- `acceptanceCriteria` 必须是至少含一项非空字符串的 `string[]`。
+- `protectedPaths`、`workspaceOutputs`、`otherConstraints` 均必须是 `string[]`，没有内容也要传 `[]`。
 - 所有受保护路径放入 `protectedPaths`，所有阶段（Investigator、Planner、Executor、Verifier）均不得修改这些路径下的任何文件。
 - `workspaceOutputs` 是唯一允许 Executor 创建产物的目录；scout 只能在该目录下的 `research/` 子目录中 clone 公开仓库。
+- 所有非路径约束放入 `otherConstraints`，各阶段必须遵守。
 
 不得把 Clarifier 放进 workflow，也不要把原始问题直接替代已确认的问题说明书。workflow 负责 Investigator、Planner、Critic、Executor、Verifier 及有界返工。
+
+### Workflow 启动失败规则
+
+若 workflow 启动失败，包括但不限于 args 校验失败、Workflow 工具报错、脚本加载失败、模型或服务临时不可用：
+
+1. 如实向用户报告具体失败原因及可用错误信息；
+2. 停止执行并等待用户决定重试或中止；
+3. **严格禁止**改用 Agent 工具、普通子代理、主 Agent 自行调研或其他方式替代 workflow 执行自动阶段；
+4. 重试时仍必须使用最后一次经用户明确确认、且确认尚未因修改而失效的问题说明书。
 
 ## 第四步：汇报与升级
 
